@@ -540,12 +540,32 @@ function workbuddyHeaders(account, accept = 'application/json') {
   return headers
 }
 
+function workbuddyAuthFailure(response) {
+  if (response.status !== 401) return ''
+  const challenge = response.headers?.get?.('www-authenticate') ?? ''
+  return /revoked/i.test(challenge)
+    ? 'WorkBuddy 登录已失效（会话已被平台撤销），请在面板重新点击“添加账号”登录。'
+    : ''
+}
+
 async function refreshWorkbuddyAccount(account, signal) {
   if (!account.refreshToken) return false
   if (account.refreshExpiresAt && account.refreshExpiresAt <= Date.now()) return false
-  const headers = workbuddyHeaders(account, 'application/json')
-  headers['x-refresh-token'] = account.refreshToken
-  headers['x-auth-refresh-source'] = 'plugin'
+  // Do not send the rejected access token here: the gateway may refuse the
+  // request before the refresh token is checked. The refresh flow only needs
+  // the refresh token and the account's domain/enterprise headers.
+  const headers = {
+    'content-type': 'application/json',
+    accept: 'application/json',
+    'user-agent': `WorkBuddy/${WORKBUDDY_APP}`,
+    'x-refresh-token': account.refreshToken,
+    'x-auth-refresh-source': 'plugin',
+    'x-domain': account.domain || 'copilot.tencent.com',
+  }
+  if (account.enterpriseId) {
+    headers['x-enterprise-id'] = account.enterpriseId
+    headers['x-tenant-id'] = account.enterpriseId
+  }
   try {
     const response = await fetch(workbuddyEndpoint(account) + '/v2/plugin/auth/token/refresh', {
       method: 'POST', headers, body: '{}', signal,
@@ -718,18 +738,24 @@ async function ensureWorkbuddyToken(account, signal) {
 
 async function workbuddyMeter(account, pathname, body, signal = AbortSignal.timeout(20_000)) {
   await ensureWorkbuddyToken(account, signal)
-  const response = await fetch(workbuddyEndpoint(account) + pathname, {
-    method: 'POST',
-    headers: { ...workbuddyHeaders(account, 'application/json'), 'accept-language': 'zh' },
-    body: JSON.stringify(body ?? {}),
-    signal,
-  })
-  const text = await response.text().catch(() => '')
+  let response
+  let text = ''
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    response = await fetch(workbuddyEndpoint(account) + pathname, {
+      method: 'POST',
+      headers: { ...workbuddyHeaders(account, 'application/json'), 'accept-language': 'zh' },
+      body: JSON.stringify(body ?? {}),
+      signal,
+    })
+    text = await response.text().catch(() => '')
+    if (workbuddyAuthFailure(response) || response.status !== 401 || attempt > 0) break
+    if (!(await refreshWorkbuddyAccount(account, signal))) break
+  }
   let payload
   try { payload = JSON.parse(text) } catch { payload = undefined }
   const code = Number.parseInt(payload?.code, 10) || 0
   if (!response.ok) {
-    const message = payload?.msg || payload?.message || payload?.error?.message || text.slice(0, 200) || `HTTP ${response.status}`
+    const message = workbuddyAuthFailure(response) || payload?.msg || payload?.message || payload?.error?.message || text.slice(0, 200) || `HTTP ${response.status}`
     throw Object.assign(new Error(message), { status: response.status, code })
   }
   if (code) throw Object.assign(new Error(payload?.msg || `WorkBuddy error ${code}`), { status: response.status, code })
@@ -1159,7 +1185,8 @@ async function workbuddyCompletion(body, res, signal, forcedAccountId = '') {
       if (response.ok) break
       const text = await response.text().catch(() => '')
       responseText = text
-      if (response.status === 401 && !refreshedOn401) {
+      const authFailure = workbuddyAuthFailure(response)
+      if (response.status === 401 && !refreshedOn401 && !authFailure) {
         refreshedOn401 = true
         if (await refreshWorkbuddyAccount(account, signal)) continue
       }
@@ -1172,7 +1199,7 @@ async function workbuddyCompletion(body, res, signal, forcedAccountId = '') {
         attempt += 1
         continue
       }
-      lastError = `WorkBuddy HTTP ${response.status}: ${text.slice(0, 300)}`
+      lastError = authFailure || `WorkBuddy HTTP ${response.status}: ${text.slice(0, 300)}`
       lastStatus = response.status === 429 ? 429 : 502
       response = null
       break
