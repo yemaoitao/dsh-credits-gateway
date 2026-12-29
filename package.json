@@ -1,0 +1,58 @@
+{
+  "name": "dsh-credits-gateway",
+  "version": "0.1.0",
+  "description": "DeepSeek Harness plugin that exposes TRAE CN and WorkBuddy CN account credits as local OpenAI-compatible model providers.",
+  "author": "yemaoitao",
+  "license": "MIT",
+  "homepage": "https://github.com/yemaoitao/dsh-credits-gateway#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yemaoitao/dsh-credits-gateway.git"
+  },
+  "bugs": {
+    "url": "https://github.com/yemaoitao/dsh-credits-gateway/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "trae",
+    "workbuddy",
+    "openai-compatible",
+    "credits"
+  ],
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ],
+      "platform": "web"
+    }
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "vendor",
+    "THIRD_PARTY_NOTICES.md",
+    "LICENSES",
+    "LICENSE",
+    "README.md"
+  ],
+  "engines": {
+    "dsh": "^0.4.0-rc.1",
+    "node": ">=22"
+  }
+}
