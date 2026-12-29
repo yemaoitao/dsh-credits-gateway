@@ -22,7 +22,7 @@ import { sealV5, v5Events, v5Images, v5Request } from './vendor/v5bridge.mjs'
 import { uploadImage } from './vendor/agentv3.mjs'
 
 export const name = 'dsh-credits-gateway'
-export const inject = ['webServer']
+export const inject = ['webServer', 'credentials']
 
 const DEFAULT_PORT = 9230
 const DEFAULT_WORKBUDDY_PORT = 9231
@@ -83,6 +83,7 @@ let disabledAccounts = new Set()
 let disabledWorkbuddyAccounts = new Set()
 let preferredAccounts = { trae: '', workbuddy: '' }
 let credentialsService
+let credentialsContext
 let wbLogin = null
 let traeLogin = null
 let autoCheckinEnabled = true
@@ -109,6 +110,19 @@ const wbStats = {
 
 function homeDir() {
   return typeof process.env.DSH_HOME === 'string' && process.env.DSH_HOME !== '' ? process.env.DSH_HOME : ''
+}
+
+// 'credentials' is a declared inject dependency, so DSH waits for it before
+// apply(). Re-resolve on use as well so a reloaded service instance is never
+// left stale in this module-level cache.
+function resolveCredentialsService() {
+  if (credentialsContext) {
+    try {
+      const current = credentialsContext.get?.('credentials') ?? credentialsContext.credentials
+      if (current) credentialsService = current
+    } catch { /* retain the last working reference */ }
+  }
+  return credentialsService
 }
 
 function stateFile() {
@@ -364,8 +378,9 @@ async function refreshTraeAccount(account, signal = AbortSignal.timeout(30_000))
       account.raw.expires_at = account.expiresAt
       if (account.refreshExpiresAt) account.raw.refresh_expires_at = account.refreshExpiresAt
     }
-    if (credentialsService?.set && account.credentialRef) {
-      try { await credentialsService.set(account.credentialRef, JSON.stringify(account.raw ?? {})) } catch { /* keep in-memory token */ }
+    const service = resolveCredentialsService()
+    if (service?.set && account.credentialRef) {
+      try { await service.set(account.credentialRef, JSON.stringify(account.raw ?? {})) } catch { /* keep in-memory token */ }
     }
     return true
   } catch {
@@ -545,9 +560,10 @@ async function refreshWorkbuddyAccount(account, signal) {
     const expires = Number(data.expiresAt ?? 0)
     if (Number.isFinite(expires) && expires > 0) account.expiresAt = expires < 1e12 ? expires * 1000 : expires
     else if (Number(data.expiresIn) > 0) account.expiresAt = Date.now() + Number(data.expiresIn) * 1000
-    if (credentialsService?.set && account.credentialRef) {
+    const service = resolveCredentialsService()
+    if (service?.set && account.credentialRef) {
       try {
-        await credentialsService.set(account.credentialRef, JSON.stringify({
+        await service.set(account.credentialRef, JSON.stringify({
           ...account.raw,
           access_token: account.token,
           refresh_token: account.refreshToken,
@@ -654,8 +670,9 @@ async function pollWorkbuddyLogin(login) {
       account_type: who.accountType || who.account_type || 'personal',
     }
     const ref = 'BUDDY_ACCOUNT_' + randomUUID().replace(/-/g, '').slice(0, 8).toUpperCase()
-    if (!credentialsService || typeof credentialsService.set !== 'function') throw new Error('DSH credentials service unavailable')
-    await credentialsService.set(ref, JSON.stringify(credential))
+    const service = resolveCredentialsService()
+    if (!service || typeof service.set !== 'function') throw new Error('DSH credentials service unavailable')
+    await service.set(ref, JSON.stringify(credential))
     login.status = 'done'
     login.nickname = credential.nickname
     login.ref = ref
@@ -935,9 +952,10 @@ async function startTraeLogin() {
         enterprise_id: '',
         account_type: 'personal',
       }
-      if (!credentialsService || typeof credentialsService.set !== 'function') throw new Error('DSH credentials service unavailable')
+      const service = resolveCredentialsService()
+      if (!service || typeof service.set !== 'function') throw new Error('DSH credentials service unavailable')
       const ref = 'TRAE_ACCOUNT_' + randomUUID().replace(/-/g, '').slice(0, 8).toUpperCase()
-      await credentialsService.set(ref, JSON.stringify(credential))
+      await service.set(ref, JSON.stringify(credential))
       login.nickname = nickname
       finishTraeLogin({ ok: true, nickname })
       html('TRAE CN 登录成功', `${nickname} 已添加，可以关闭此页面。`)
@@ -1905,7 +1923,8 @@ function registerPanelRoutes(ctx) {
     if (!account) return { ok: false, error: '账号不存在或已被删除' }
     const ref = account.credentialRef
     try {
-      if (credentialsService && typeof credentialsService.unset === 'function' && ref) await credentialsService.unset(ref)
+      const service = resolveCredentialsService()
+      if (service && typeof service.unset === 'function' && ref) await service.unset(ref)
     } catch (error) {
       return { ok: false, error: `删除凭据失败：${error?.message ?? error}` }
     }
@@ -2050,13 +2069,15 @@ export function apply(ctx, config = {}) {
   activePort = Number(config?.port) || DEFAULT_PORT
   activeWorkbuddyPort = Number(config?.workbuddyPort) || DEFAULT_WORKBUDDY_PORT
 
+  credentialsContext = ctx
+  credentialsService = undefined
   // llm-pi-ai custom routes require a credential reference; the proxies
   // themselves do not validate these keys, so local placeholders are enough.
   try {
-    credentialsService = ctx.get?.('credentials') ?? ctx.credentials
-    if (credentialsService && typeof credentialsService.set === 'function') {
+    const service = resolveCredentialsService()
+    if (service && typeof service.set === 'function') {
       for (const [ref, value] of [[PROXY_KEY_REF, PROXY_KEY_VALUE], [WORKBUDDY_KEY_REF, WORKBUDDY_KEY_VALUE]]) {
-        Promise.resolve(credentialsService.set(ref, value)).catch((error) => {
+        Promise.resolve(service.set(ref, value)).catch((error) => {
           ctx.logger?.warn?.(`[dsh-credits-gateway] could not store local provider key ${ref}: ${error?.message ?? error}`)
         })
       }
