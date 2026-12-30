@@ -82,8 +82,6 @@ let activeWorkbuddyPort = DEFAULT_WORKBUDDY_PORT
 let disabledAccounts = new Set()
 let disabledWorkbuddyAccounts = new Set()
 let preferredAccounts = { trae: '', workbuddy: '' }
-let traeAccessBlockedUntil = 0
-let traeAccessStrikes = 0
 let credentialsService
 let credentialsContext
 let wbLogin = null
@@ -153,8 +151,6 @@ function loadLocalState() {
     autoCheckinEnabled = parsed?.autoCheckinEnabled !== false
     lastCheckin = parsed?.lastCheckin && typeof parsed.lastCheckin === 'object' ? parsed.lastCheckin : {}
     checkinResults = parsed?.checkinResults && typeof parsed.checkinResults === 'object' ? parsed.checkinResults : {}
-    traeAccessBlockedUntil = Number(parsed?.traeAccessBlockedUntil) || 0
-    traeAccessStrikes = Number(parsed?.traeAccessStrikes) || 0
     if (file !== target) saveLocalState()
   } catch { /* first run */ }
 }
@@ -169,8 +165,6 @@ function saveLocalState() {
     autoCheckinEnabled,
     lastCheckin,
     checkinResults,
-    traeAccessBlockedUntil,
-    traeAccessStrikes,
   }, null, 2) + '\n', 'utf8')
 }
 
@@ -409,8 +403,6 @@ async function ensureTraeToken(account, signal = AbortSignal.timeout(30_000)) {
 }
 
 async function traeUgPost(account, pathname, body, signal = AbortSignal.timeout(30_000)) {
-  const cooldown = traeAccessCooldownMessage()
-  if (cooldown) throw new Error(cooldown)
   await ensureTraeToken(account, signal)
   const response = await fetch('https://api.trae.cn' + pathname, {
     method: 'POST',
@@ -421,10 +413,7 @@ async function traeUgPost(account, pathname, body, signal = AbortSignal.timeout(
   const text = await response.text().catch(() => '')
   let payload
   try { payload = JSON.parse(text) } catch { payload = undefined }
-  if (!response.ok) {
-    if (isTraeAccessRejected(response.status, text)) recordTraeAccessRejection()
-    throw new Error(traeAccessCooldownMessage() || payload?.message || payload?.msg || text.slice(0, 200) || `HTTP ${response.status}`)
-  }
+  if (!response.ok) throw new Error(payload?.message || payload?.msg || text.slice(0, 200) || `HTTP ${response.status}`)
   return payload ?? {}
 }
 
@@ -993,7 +982,6 @@ async function startTraeLogin() {
       if (!service || typeof service.set !== 'function') throw new Error('DSH credentials service unavailable')
       const ref = 'TRAE_ACCOUNT_' + randomUUID().replace(/-/g, '').slice(0, 8).toUpperCase()
       await service.set(ref, JSON.stringify(credential))
-      clearTraeAccessCooldown()
       login.nickname = nickname
       finishTraeLogin({ ok: true, nickname })
       html('TRAE CN 登录成功', `${nickname} 已添加，可以关闭此页面。`)
@@ -1384,7 +1372,6 @@ function noteAccountSuccess(id) {
   stats.accounts.set(id, current)
   stats.lastError = ''
   setPreferredAccount('trae', id)
-  clearTraeAccessCooldown()
 }
 
 function noteRequestFailure(message) {
@@ -1392,41 +1379,11 @@ function noteRequestFailure(message) {
   stats.lastError = String(message ?? 'unknown error').slice(0, 300)
 }
 
-function isTraeAccessRejected(status, text) {
-  return (status === 403 || status === 429) && /access_rejected/i.test(String(text ?? ''))
-}
-
-function traeAccessCooldownMessage(now = Date.now()) {
-  if (!traeAccessBlockedUntil || traeAccessBlockedUntil <= now) return ''
-  const minutes = Math.max(1, Math.ceil((traeAccessBlockedUntil - now) / 60_000))
-  return `TRAE 平台暂时拒绝访问（access_rejected U002），已暂停 TRAE 请求，约 ${minutes} 分钟后可重试。请改用其他提供方，或在面板重新添加/登录 TRAE 账号。`
-}
-
-function recordTraeAccessRejection() {
-  if (traeAccessBlockedUntil > Date.now()) return
-  traeAccessStrikes = Math.min((Number(traeAccessStrikes) || 0) + 1, 6)
-  const delay = Math.min(12 * 60 * 60 * 1000, 30 * 60 * 1000 * (2 ** (traeAccessStrikes - 1)))
-  traeAccessBlockedUntil = Date.now() + delay
-  saveLocalState()
-}
-
-function clearTraeAccessCooldown() {
-  if (!traeAccessBlockedUntil && !traeAccessStrikes) return
-  traeAccessBlockedUntil = 0
-  traeAccessStrikes = 0
-  saveLocalState()
-}
-
 async function chatCompletion(body, res, signal, forcedAccountId = '') {
   const model = String(body?.model ?? '').trim()
   if (!model) return sendJson(res, 400, openAiError(400, 'model is required', 'invalid_request_error'))
   stats.requests += 1
   stats.lastRequestAt = Date.now()
-  const cooldown = traeAccessCooldownMessage()
-  if (cooldown) {
-    noteRequestFailure(cooldown)
-    return sendJson(res, 403, openAiError(403, cooldown, 'upstream_error'))
-  }
 
   let accounts
   try {
@@ -1448,7 +1405,6 @@ async function chatCompletion(body, res, signal, forcedAccountId = '') {
   const ordered = orderedAccounts('trae', accounts)
   let lastError = 'all TRAE accounts failed'
   let lastStatus = 502
-  let accessRejected = false
 
   for (const account of ordered) {
     try { await ensureTraeToken(account, signal) }
@@ -1490,13 +1446,6 @@ async function chatCompletion(body, res, signal, forcedAccountId = '') {
           if (await refreshTraeAccount(account, signal)) { f -= 1; continue }
         }
         const text = await upstream.text().catch(() => '')
-        if (isTraeAccessRejected(upstream.status, text)) {
-          recordTraeAccessRejection()
-          lastError = traeAccessCooldownMessage()
-          lastStatus = 403
-          accessRejected = true
-          break
-        }
         lastError = `TRAE HTTP ${upstream.status}: ${text.slice(0, 300)}`
         lastStatus = upstream.status === 429 ? 429 : 502
         // Wrong agent/function for this model: try the next function on the same account.
@@ -1634,7 +1583,6 @@ async function chatCompletion(body, res, signal, forcedAccountId = '') {
         return
       }
     }
-    if (accessRejected) break
   }
 
   noteRequestFailure(lastError)
@@ -1764,10 +1712,6 @@ async function checkinOneAccount(platform, account, { force = false } = {}) {
   const today = todayInShanghai()
   if (!force && lastCheckin[key] === today) {
     return { skipped: true, ok: true, message: '今日已签到', already: true }
-  }
-  if (platform === 'trae') {
-    const cooldown = traeAccessCooldownMessage()
-    if (cooldown) return { skipped: true, ok: false, message: cooldown }
   }
   let result
   try {
