@@ -1,6 +1,6 @@
 {
   "name": "dsh-credits-gateway",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "DeepSeek Harness plugin that exposes TRAE CN and WorkBuddy CN account credits as local OpenAI-compatible model providers.",
   "author": "yemaoitao",
   "license": "MIT",
